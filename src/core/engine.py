@@ -156,10 +156,11 @@ class GameEngine:
             except Exception:
                 pass
         if IS_ANDROID:
-            # On Android SDL2, avoid pygame.SCALED (causes crashes or mismatched surface sizes on phones/TVs!).
-            # Use the native fullscreen Android surface and letterbox-scale our 960x540 UI buffer cleanly.
+            # On Android SDL2, avoid pygame.SCALED; use native fullscreen surface and scale our 960x540 UI buffer
+            # to 100% of self.screen (0, 0 -> sw, sh) so there is zero squishing/letterbox offset and 1:1 touch alignment!
             screen = None
             for mode_args in (
+                ((0, 0), pygame.FULLSCREEN | pygame.RESIZABLE),
                 ((0, 0), pygame.FULLSCREEN),
                 ((0, 0), 0),
                 ((UI_WIDTH, UI_HEIGHT), 0),
@@ -192,23 +193,18 @@ class GameEngine:
         return screen
 
     def _update_viewport(self) -> None:
-        """Computes exact 16:9 letterboxed viewport on physical Android/non-SCALED screens."""
+        """Keeps self.screen synced with SDL2 window surface and fills 100% of the screen on Android (1:1 touch!)."""
+        cur = pygame.display.get_surface()
+        if cur is not None:
+            self.screen = cur
         sw, sh = self.screen.get_size()
         if sw <= 0 or sh <= 0:
             self._viewport = (0, 0, UI_WIDTH, UI_HEIGHT)
             self.input.touch_viewport = (0.0, 0.0, 1.0, 1.0)
             return
-        if not IS_ANDROID and (sw, sh) == (UI_WIDTH, UI_HEIGHT):
-            self._viewport = (0, 0, UI_WIDTH, UI_HEIGHT)
-            self.input.touch_viewport = (0.0, 0.0, 1.0, 1.0)
-            return
-        scale = min(sw / float(UI_WIDTH), sh / float(UI_HEIGHT))
-        vp_w = max(1, int(round(UI_WIDTH * scale)))
-        vp_h = max(1, int(round(UI_HEIGHT * scale)))
-        vp_x = (sw - vp_w) // 2
-        vp_y = (sh - vp_h) // 2
-        self._viewport = (vp_x, vp_y, vp_w, vp_h)
-        self.input.touch_viewport = (vp_x / float(sw), vp_y / float(sh), vp_w / float(sw), vp_h / float(sh))
+        # Always map 100% of the active surface (0, 0, sw, sh) -> guarantees full-screen image AND exact 1:1 finger touch!
+        self._viewport = (0, 0, sw, sh)
+        self.input.touch_viewport = (0.0, 0.0, 1.0, 1.0)
 
     def _hide_android_loading_screen(self) -> None:
         if (not IS_ANDROID) or self._android_loading_hidden:
@@ -426,13 +422,19 @@ class GameEngine:
             if (not IS_ANDROID) and pygame.mouse.get_focused():
                 self._render_custom_cursor(ui_surf, raw_mouse, vmouse)
 
-            # Present onto physical screen (direct on Desktop SCALED, letterboxed 16:9 on Android phones/TVs!)
+            # Present onto physical screen (direct on Desktop SCALED, 100% edge-to-edge full screen on Android!)
             if ui_surf is not self.screen:
                 self._update_viewport()
-                vp_x, vp_y, vp_w, vp_h = self._viewport
-                self.screen.fill((0, 0, 0))
-                scaled = pygame.transform.scale(ui_surf, (vp_w, vp_h))
-                self.screen.blit(scaled, (vp_x, vp_y))
+                sw, sh = self.screen.get_size()
+                if (sw, sh) == (UI_WIDTH, UI_HEIGHT):
+                    self.screen.blit(ui_surf, (0, 0))
+                else:
+                    try:
+                        pygame.transform.scale(ui_surf, (sw, sh), self.screen)
+                    except ValueError:
+                        # Surface format changed after Android orientation/resume -> re-convert ui_surf and blit!
+                        self._ui_surface = ui_surf.convert(self.screen)
+                        pygame.transform.scale(self._ui_surface, (sw, sh), self.screen)
 
             pygame.display.flip()
             if IS_ANDROID and not self._android_loading_hidden:
