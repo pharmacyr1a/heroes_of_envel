@@ -12,7 +12,8 @@ class Pygame26Recipe(CompiledComponentsPythonRecipe):
     """
 
     version = "2.6.1"
-    url = "https://github.com/pygame/pygame/archive/refs/tags/{version}.tar.gz"
+    # PyPI sdist ships pre-generated Cython .c files (src_c/_sdl2/*.c & src_c/pypm.c) so hostpython3 doesn't need Cython 3!
+    url = "https://files.pythonhosted.org/packages/49/cc/08bba60f00541f62aaa252ce0cfbd60aebd04616c0b9574f755b583e45ae/pygame-{version}.tar.gz"
 
     site_packages_name = "pygame"
     name = "pygame"
@@ -77,6 +78,8 @@ class Pygame26Recipe(CompiledComponentsPythonRecipe):
         env["USE_SDL2"] = "1"
         env["PYGAME_CROSS_COMPILE"] = "TRUE"
         env["PYGAME_ANDROID"] = "TRUE"
+        # Avoid pygame setup.py adding -Werror on CI runners under NDK clang
+        env.pop("CI", None)
         return env
 
 
