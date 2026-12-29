@@ -35,10 +35,13 @@ try:
 except Exception:  # pragma: no cover - fallback when SDL2 controller module unavailable
     _sdl_controller = None
 
-_ANDROID_BACK_KEY = getattr(pygame, "K_AC_BACK", -1)
-_ANDROID_SELECT_KEYS = tuple(
-    k for k in (getattr(pygame, "K_SELECT", -1), getattr(pygame, "K_KP_ENTER", -1)) if k >= 0
+_ANDROID_BACK_KEYS = tuple(
+    k for k in {getattr(pygame, "K_AC_BACK", -1), 1073742094} if k >= 0
 )
+_ANDROID_SELECT_KEYS = tuple(
+    k for k in {getattr(pygame, "K_SELECT", -1), 1073741942, getattr(pygame, "K_KP_ENTER", -1)} if k >= 0
+)
+_IGNORED_JOYSTICK_TOKENS = ("accelerometer", "gyro", "sensor", "motion")
 
 
 def _norm_axis(val: float) -> float:
@@ -355,11 +358,21 @@ class InputManager:
         self.mouse_wheel_y: int = 0
         self.mouse_pos = (0, 0)
         self.touch = TouchControlsOverlay()
+        self.touch_viewport: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
         self.tv_remote_used: bool = False
 
         self._slots: List[_GamepadSlot] = [_GamepadSlot(), _GamepadSlot()]
         self._init_gamepad_subsystem()
         self.refresh_gamepads()
+
+    def _map_finger(self, event: pygame.event.Event) -> tuple[float, float]:
+        """Maps SDL2 normalized screen touch (0..1) into normalized 16:9 game viewport (0..1)."""
+        raw_x = float(getattr(event, "x", 0.0))
+        raw_y = float(getattr(event, "y", 0.0))
+        vx, vy, vw, vh = self.touch_viewport
+        nx = (raw_x - vx) / vw if vw > 1e-4 else raw_x
+        ny = (raw_y - vy) / vh if vh > 1e-4 else raw_y
+        return (max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny)))
 
     # Backwards-compatible aliases pointing to primary gamepad slot 0 (used by tests!)
     @property
@@ -425,8 +438,16 @@ class InputManager:
             try:
                 joy = pygame.joystick.Joystick(idx)
                 joy.init()
+                jname = str(joy.get_name() or f"Gamepad {attached + 1}")
+                # On Android phones SDL2 exposes the built-in Accelerometer as Joystick #0 — never treat it as a gamepad!
+                if any(tok in jname.lower() for tok in _IGNORED_JOYSTICK_TOKENS):
+                    try:
+                        joy.quit()
+                    except Exception:
+                        pass
+                    continue
                 slot.joy = joy
-                slot.name = str(joy.get_name() or f"Gamepad {attached + 1}")
+                slot.name = jname
                 try:
                     slot.instance_id = joy.get_instance_id()
                 except Exception:
@@ -527,7 +548,7 @@ class InputManager:
         if event.type == pygame.KEYDOWN:
             key = event.key
             # Android & Android TV Remote Back / Select / OK hardware keys
-            if _ANDROID_BACK_KEY >= 0 and key == _ANDROID_BACK_KEY:
+            if key in _ANDROID_BACK_KEYS:
                 key = pygame.K_ESCAPE
             elif key in _ANDROID_SELECT_KEYS:
                 key = pygame.K_RETURN
@@ -538,15 +559,14 @@ class InputManager:
             self.keys_down.add(key)
         elif event.type == pygame.KEYUP:
             key = event.key
-            if _ANDROID_BACK_KEY >= 0 and key == _ANDROID_BACK_KEY:
+            if key in _ANDROID_BACK_KEYS:
                 key = pygame.K_ESCAPE
             elif key in _ANDROID_SELECT_KEYS:
                 key = pygame.K_RETURN
             self.keys_down.discard(key)
         elif event.type == pygame.FINGERDOWN:
             self.tv_remote_used = False
-            nx = max(0.0, min(1.0, float(getattr(event, "x", 0.0))))
-            ny = max(0.0, min(1.0, float(getattr(event, "y", 0.0))))
+            nx, ny = self._map_finger(event)
             fid = int(getattr(event, "finger_id", 0))
             if not self.touch.handle_finger_down(fid, nx, ny):
                 tx = max(0, min(VIRTUAL_WIDTH - 1, int(nx * VIRTUAL_WIDTH)))
@@ -556,8 +576,7 @@ class InputManager:
                 self.mouse_down.add(1)
             return
         elif event.type == pygame.FINGERMOTION:
-            nx = max(0.0, min(1.0, float(getattr(event, "x", 0.0))))
-            ny = max(0.0, min(1.0, float(getattr(event, "y", 0.0))))
+            nx, ny = self._map_finger(event)
             fid = int(getattr(event, "finger_id", 0))
             if not self.touch.handle_finger_motion(fid, nx, ny):
                 tx = max(0, min(VIRTUAL_WIDTH - 1, int(nx * VIRTUAL_WIDTH)))

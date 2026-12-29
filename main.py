@@ -1,4 +1,4 @@
-"""Heroes of Envel — standalone 16-bit dark fantasy desktop game."""
+"""Heroes of Envel — standalone 16-bit dark fantasy desktop, Android & Android TV game."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from pathlib import Path
 
 # Always use physical Xbox button positions (Bottom=A, Right=B, Left=X, Top=Y) even on Switch Pro controllers!
 os.environ.setdefault("SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS", "0")
+# Prevent Android phone accelerometers from masquerading as a gamepad!
+os.environ.setdefault("SDL_ACCELEROMETER_AS_JOYSTICK", "0")
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -48,28 +50,91 @@ def _write_crash_log(exc: BaseException) -> Path:
     return log_path
 
 
+def _show_android_crash_screen(exc: BaseException) -> None:
+    """Displays the exact Python error directly on Android screen instead of silently closing."""
+    from src.core.settings import IS_ANDROID
+
+    if not IS_ANDROID:
+        return
+    tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    short_err = f"{type(exc).__name__}: {exc}"
+    try:
+        from jnius import autoclass  # type: ignore
+
+        act = autoclass("org.kivy.android.PythonActivity").mActivity
+        if act is not None:
+            try:
+                act.removeLoadingScreen()
+            except Exception:
+                pass
+            try:
+                act.toastError(f"Heroes of Envel error: {short_err}")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        import time
+        import pygame
+
+        if not pygame.get_init():
+            pygame.init()
+        surf = pygame.display.get_surface()
+        if surf is None:
+            surf = pygame.display.set_mode((0, 0))
+        font = pygame.font.Font(None, max(22, surf.get_height() // 28))
+        raw_lines = ["HEROES OF ENVEL - CRASH REPORT (tap screen to exit)", ""]
+        for chunk in "".join(tb_lines).splitlines():
+            while len(chunk) > 88:
+                raw_lines.append(chunk[:88])
+                chunk = "  " + chunk[88:]
+            raw_lines.append(chunk)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 20.0:
+            for ev in pygame.event.get():
+                if ev.type in (pygame.QUIT, pygame.FINGERDOWN, pygame.MOUSEBUTTONDOWN, pygame.KEYDOWN):
+                    return
+            surf.fill((36, 10, 14))
+            y = 24
+            for i, line in enumerate(raw_lines[-26:]):
+                col = (255, 224, 110) if i == 0 else (245, 240, 240)
+                surf.blit(font.render(line, True, col), (24, y))
+                y += font.get_linesize() + 2
+            pygame.display.flip()
+            time.sleep(0.05)
+    except Exception:
+        pass
+
+
 def main() -> None:
-    ensure_assets()
     try:
-        import pygame  # noqa: F401
-    except ImportError:
-        print(
-            "\n[Heroes of Envel] Для запуска графического окна требуется библиотека pygame-ce.\n"
-            "Установите её командой:\n"
-            "    python -m pip install pygame-ce\n"
-        )
-        sys.exit(1)
+        ensure_assets()
+        try:
+            import pygame  # noqa: F401
+        except ImportError:
+            print(
+                "\n[Heroes of Envel] Для запуска графического окна требуется библиотека pygame-ce.\n"
+                "Установите её командой:\n"
+                "    python -m pip install pygame-ce\n",
+                flush=True,
+            )
+            sys.exit(1)
 
-    from src.core.engine import GameEngine
-    from src.scenes.main_menu import MainMenuScene
+        from src.core.engine import GameEngine
+        from src.scenes.main_menu import MainMenuScene
 
-    try:
         engine = GameEngine()
         engine.run(MainMenuScene(engine))
     except Exception as exc:
-        log_path = _write_crash_log(exc)
+        try:
+            log_path = _write_crash_log(exc)
+        except Exception:
+            log_path = None
         traceback.print_exc()
-        print(f"\n[Heroes of Envel] Crash log saved to: {log_path}")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        print(f"\n[Heroes of Envel] Crash log saved to: {log_path}", flush=True)
+        _show_android_crash_screen(exc)
         sys.exit(1)
 
 

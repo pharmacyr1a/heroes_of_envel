@@ -16,13 +16,23 @@ IS_ANDROID = (
     ("ANDROID_ARGUMENT" in os.environ)
     or ("ANDROID_PRIVATE" in os.environ)
     or ("P4A_BOOTSTRAP" in os.environ)
+    or hasattr(sys, "getandroidapilevel")
     or (sys.platform == "android")
 )
 
+# Lazily detected AFTER pygame.init() via detect_android_tv() so jnius is NEVER called at module import time!
+IS_ANDROID_TV = False
+_ANDROID_TV_CHECKED = False
 
-def _detect_android_tv() -> bool:
-    """Detects Android TV / Leanback UI mode at runtime on Android (safely False on desktop/phones)."""
+
+def detect_android_tv() -> bool:
+    """Safely detects Android TV / Leanback UI mode AFTER SDL/pygame has initialized."""
+    global IS_ANDROID_TV, _ANDROID_TV_CHECKED
+    if _ANDROID_TV_CHECKED:
+        return IS_ANDROID_TV
+    _ANDROID_TV_CHECKED = True
     if not IS_ANDROID:
+        IS_ANDROID_TV = False
         return False
     try:
         from jnius import autoclass  # type: ignore
@@ -34,13 +44,10 @@ def _detect_android_tv() -> bool:
         if activity is not None:
             ui_mgr = activity.getSystemService(Context.UI_MODE_SERVICE)
             if ui_mgr is not None and ui_mgr.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION:
-                return True
+                IS_ANDROID_TV = True
     except Exception:
-        pass
-    return False
-
-
-IS_ANDROID_TV = _detect_android_tv()
+        IS_ANDROID_TV = False
+    return IS_ANDROID_TV
 
 # Difficulty presets for replaying already-completed levels!
 DIFFICULTIES: tuple[tuple[str, str, float], ...] = (

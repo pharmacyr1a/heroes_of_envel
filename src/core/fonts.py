@@ -29,11 +29,15 @@ class FontBank:
         self._reg_ttf = FONTS_DIR / "envel_regular.ttf"
         self._bold_ttf = FONTS_DIR / "envel_bold.ttf"
         self._has_bundled_ttf = self._reg_ttf.exists()
-        self._font_name = self._pick_font_name()
+        # Never call pygame.font.get_fonts() (fc-list) on Android or when bundled Cyrillic TTFs are available!
+        self._font_name = "" if self._has_bundled_ttf else self._pick_font_name()
 
     @staticmethod
     def _pick_font_name() -> str:
-        available = set(pygame.font.get_fonts())
+        try:
+            available = set(pygame.font.get_fonts())
+        except Exception:
+            return ""
         for name in _FONT_CANDIDATES:
             if name in available:
                 return name

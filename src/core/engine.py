@@ -7,6 +7,8 @@ from typing import Optional
 
 # Ensure physical Xbox button layout (Bottom=A, Right=B, Left=X, Top=Y) across ALL controllers before pygame.init()!
 os.environ.setdefault("SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS", "0")
+# Prevent Android phone accelerometers from registering as SDL2 Joystick #0!
+os.environ.setdefault("SDL_ACCELEROMETER_AS_JOYSTICK", "0")
 
 import pygame
 
@@ -20,7 +22,6 @@ from src.core.settings import (
     GAME_TITLE,
     GAME_VERSION,
     IS_ANDROID,
-    IS_ANDROID_TV,
     MAX_DT,
     TARGET_FPS,
     UI_HEIGHT,
@@ -29,6 +30,7 @@ from src.core.settings import (
     UserConfig,
     VIRTUAL_HEIGHT,
     VIRTUAL_WIDTH,
+    detect_android_tv,
 )
 from src.scenes.base import Scene
 
@@ -99,13 +101,25 @@ class GameEngine:
     """Owns the GPU-scaled SDL2 window, 480x270 pixel buffer, direct 960x540 HD UI, and Scene."""
 
     def __init__(self) -> None:
+        if IS_ANDROID:
+            # Handle Android touch natively via FINGERDOWN/MOTION/UP without duplicate synthetic mouse clicks!
+            os.environ.setdefault("SDL_TOUCH_MOUSE_EVENTS", "0")
         pygame.init()
+        self.is_android_tv: bool = detect_android_tv()
         self.config = UserConfig.load()
         self.running = True
         self.clock = pygame.time.Clock()
         self.screen: pygame.Surface = self._create_window()
         # Match display pixel format so 2x scaling is a pure native blit with zero conversion overhead!
         self.canvas = pygame.Surface((VIRTUAL_WIDTH, VIRTUAL_HEIGHT)).convert()
+        # Dedicated 960x540 UI buffer whenever physical screen differs from 960x540 (e.g. Android phones/TVs)!
+        self._ui_surface: pygame.Surface = (
+            self.screen
+            if (not IS_ANDROID and self.screen.get_size() == (UI_WIDTH, UI_HEIGHT))
+            else pygame.Surface((UI_WIDTH, UI_HEIGHT)).convert()
+        )
+        self._viewport: tuple[int, int, int, int] = (0, 0, UI_WIDTH, UI_HEIGHT)
+        self._android_loading_hidden: bool = False
         self._fade_overlay = pygame.Surface((UI_WIDTH, UI_HEIGHT)).convert()
         self._fade_overlay.fill((6, 6, 12))
 
@@ -115,6 +129,7 @@ class GameEngine:
         self.input = InputManager()
         self.input.rumble_enabled = self.config.gamepad_rumble
         self.progression = GameProgression.load()
+        self._update_viewport()
 
         self.scene: Optional[Scene] = None
         self._next_scene: Optional[Scene] = None
@@ -140,13 +155,31 @@ class GameEngine:
                 pygame.display.set_icon(pygame.image.load(str(icon_p)))
             except Exception:
                 pass
-        use_fs = True if IS_ANDROID else self.config.fullscreen
+        if IS_ANDROID:
+            # On Android SDL2, avoid pygame.SCALED (causes crashes or mismatched surface sizes on phones/TVs!).
+            # Use the native fullscreen Android surface and letterbox-scale our 960x540 UI buffer cleanly.
+            screen = None
+            for mode_args in (
+                ((0, 0), pygame.FULLSCREEN),
+                ((0, 0), 0),
+                ((UI_WIDTH, UI_HEIGHT), 0),
+            ):
+                try:
+                    screen = pygame.display.set_mode(*mode_args)
+                    break
+                except pygame.error:
+                    continue
+            if screen is None:
+                screen = pygame.display.set_mode((UI_WIDTH, UI_HEIGHT))
+            return screen
+
+        use_fs = self.config.fullscreen
         flags = pygame.SCALED | (pygame.FULLSCREEN if use_fs else pygame.RESIZABLE)
         # Avoid pairing vsync=1 with clock.tick(60) on Windows (Windows timer jitter misses VSync -> 50-55 FPS dips!)
         screen = pygame.display.set_mode((UI_WIDTH, UI_HEIGHT), flags)
 
         # Apply user's preferred desktop window size (GPU scales 960x540 automatically!)
-        if not IS_ANDROID and not self.config.fullscreen:
+        if not self.config.fullscreen:
             try:
                 win = pygame.Window.from_display_module()
                 win.size = (VIRTUAL_WIDTH * self.config.window_scale, VIRTUAL_HEIGHT * self.config.window_scale)
@@ -158,8 +191,56 @@ class GameEngine:
             pass
         return screen
 
+    def _update_viewport(self) -> None:
+        """Computes exact 16:9 letterboxed viewport on physical Android/non-SCALED screens."""
+        sw, sh = self.screen.get_size()
+        if sw <= 0 or sh <= 0:
+            self._viewport = (0, 0, UI_WIDTH, UI_HEIGHT)
+            self.input.touch_viewport = (0.0, 0.0, 1.0, 1.0)
+            return
+        if not IS_ANDROID and (sw, sh) == (UI_WIDTH, UI_HEIGHT):
+            self._viewport = (0, 0, UI_WIDTH, UI_HEIGHT)
+            self.input.touch_viewport = (0.0, 0.0, 1.0, 1.0)
+            return
+        scale = min(sw / float(UI_WIDTH), sh / float(UI_HEIGHT))
+        vp_w = max(1, int(round(UI_WIDTH * scale)))
+        vp_h = max(1, int(round(UI_HEIGHT * scale)))
+        vp_x = (sw - vp_w) // 2
+        vp_y = (sh - vp_h) // 2
+        self._viewport = (vp_x, vp_y, vp_w, vp_h)
+        self.input.touch_viewport = (vp_x / float(sw), vp_y / float(sh), vp_w / float(sw), vp_h / float(sh))
+
+    def _hide_android_loading_screen(self) -> None:
+        if (not IS_ANDROID) or self._android_loading_hidden:
+            return
+        self._android_loading_hidden = True
+        try:
+            import android  # type: ignore
+
+            if hasattr(android, "loadingscreen"):
+                android.loadingscreen.hide_loading_screen()
+                return
+        except Exception:
+            pass
+        try:
+            from jnius import autoclass  # type: ignore
+
+            act = autoclass("org.kivy.android.PythonActivity").mActivity
+            if act is not None:
+                act.removeLoadingScreen()
+        except Exception:
+            pass
+
     def apply_display_settings(self) -> None:
-        self.screen = self._create_window()
+        # Never call pygame.display.set_mode() a second time on Android (crashes SDLActivity on some devices!)
+        if not IS_ANDROID:
+            self.screen = self._create_window()
+            self._ui_surface = (
+                self.screen
+                if self.screen.get_size() == (UI_WIDTH, UI_HEIGHT)
+                else pygame.Surface((UI_WIDTH, UI_HEIGHT)).convert()
+            )
+            self._update_viewport()
         self.audio.set_volume(self.config.sfx_volume)
         self.audio.set_music_volume(self.config.music_volume)
         self.input.rumble_enabled = self.config.gamepad_rumble
@@ -183,11 +264,15 @@ class GameEngine:
         self.progression.save()
         self.running = False
 
-    @staticmethod
-    def _screen_to_virtual(pos: tuple[int, int]) -> tuple[int, int]:
-        # pygame.SCALED automatically maps mouse coordinates into 960x540 space
-        vx = pos[0] // UI_SCALE
-        vy = pos[1] // UI_SCALE
+    def _screen_to_virtual(self, pos: tuple[int, int]) -> tuple[int, int]:
+        # Maps raw screen coordinates cleanly into 480x270 virtual space (both desktop SCALED and Android letterbox!)
+        vp_x, vp_y, vp_w, vp_h = self._viewport
+        if vp_w > 0 and vp_h > 0 and (IS_ANDROID or self.screen.get_size() != (UI_WIDTH, UI_HEIGHT)):
+            vx = int((pos[0] - vp_x) * VIRTUAL_WIDTH / vp_w)
+            vy = int((pos[1] - vp_y) * VIRTUAL_HEIGHT / vp_h)
+        else:
+            vx = pos[0] // UI_SCALE
+            vy = pos[1] // UI_SCALE
         return (max(0, min(VIRTUAL_WIDTH - 1, vx)), max(0, min(VIRTUAL_HEIGHT - 1, vy)))
 
     def _is_active_gameplay_scene(self) -> bool:
@@ -246,18 +331,25 @@ class GameEngine:
     def run(self, initial_scene: Scene) -> None:
         self.set_scene(initial_scene, instant=True)
         while self.running:
-            # High-precision frame pacer on Windows -> rock-solid 60 FPS without 50-55 FPS sleep overshoot!
-            dt = min(MAX_DT, self.clock.tick_busy_loop(TARGET_FPS) / 1000.0)
+            # High-precision frame pacer on Desktop; battery-friendly tick on Android!
+            if IS_ANDROID:
+                dt = min(MAX_DT, self.clock.tick(TARGET_FPS) / 1000.0)
+            else:
+                dt = min(MAX_DT, self.clock.tick_busy_loop(TARGET_FPS) / 1000.0)
 
             self.input.begin_frame()
-            raw_mouse = pygame.mouse.get_pos()
-            vmouse = self._screen_to_virtual(raw_mouse)
-            self.input.mouse_pos = vmouse
+            if IS_ANDROID:
+                raw_mouse = (0, 0)
+                vmouse = self.input.mouse_pos
+            else:
+                raw_mouse = pygame.mouse.get_pos()
+                vmouse = self._screen_to_virtual(raw_mouse)
+                self.input.mouse_pos = vmouse
 
             # Update Android touchscreen virtual gamepad visibility (auto-hidden on Desktop, Android TV & Gamepads!)
             want_touch = (
                 IS_ANDROID
-                and (not IS_ANDROID_TV)
+                and (not self.is_android_tv)
                 and (not self.input.gamepad_connected)
                 and (not self.input.tv_remote_used)
                 and self._is_active_gameplay_scene()
@@ -276,13 +368,17 @@ class GameEngine:
                     if self.scene is not None and hasattr(self.scene, "paused") and self._is_active_gameplay_scene():
                         setattr(self.scene, "paused", True)
                 elif event.type == getattr(pygame, "APP_DIDENTERFOREGROUND", -1):
+                    self._update_viewport()
                     self.audio.set_volume(self.config.sfx_volume)
                     self.audio.set_music_volume(self.config.music_volume)
+                elif event.type in (getattr(pygame, "VIDEORESIZE", -1), getattr(pygame, "WINDOWSIZECHANGED", -1)):
+                    self._update_viewport()
                 else:
-                    self.input.process_event(event, vmouse)
+                    self.input.process_event(event, None if IS_ANDROID else vmouse)
             # Poll gamepad AFTER pygame.event.get() so SDL2 HIDAPI (Switch Pro / BT) state is 100% fresh!
             self.input.poll_gamepad(dt)
-            self._update_cursor_state(dt, raw_mouse)
+            if not IS_ANDROID:
+                self._update_cursor_state(dt, raw_mouse)
 
             if self._fade_dir == 1:
                 self._fade_alpha += self._fade_speed * dt
@@ -301,35 +397,46 @@ class GameEngine:
                     self._fade_alpha = 0.0
                     self._fade_dir = 0
 
+            ui_surf = self._ui_surface
             if self.scene:
                 self.scene.update(dt)
                 # 1. Render 16-bit world onto 480x270 canvas
                 self.scene.render(self.canvas)
-                # 2. Zero-allocation 2x sharp pixel blit directly into 960x540 GPU-scaled screen
-                pygame.transform.scale(self.canvas, (UI_WIDTH, UI_HEIGHT), self.screen)
-                # 3. Render crisp HD UI & cached Russian typography directly onto screen
-                self.scene.render_ui(self.screen)
+                # 2. Sharp 2x pixel blit into guaranteed 960x540 UI buffer
+                pygame.transform.scale(self.canvas, (UI_WIDTH, UI_HEIGHT), ui_surf)
+                # 3. Render crisp HD UI & cached Russian typography onto 960x540 UI buffer
+                self.scene.render_ui(ui_surf)
                 if self.input.touch.active:
-                    self.input.touch.render(self.screen, self.fonts)
+                    self.input.touch.render(ui_surf, self.fonts)
 
             if self.config.show_fps:
                 fps_txt = f"{int(self.clock.get_fps())} FPS"
-                self.fonts.draw_text(self.screen, fps_txt, (VIRTUAL_WIDTH - 6, 3), size=8, right=True)
+                self.fonts.draw_text(ui_surf, fps_txt, (VIRTUAL_WIDTH - 6, 3), size=8, right=True)
 
             if self._fade_alpha > 0.5:
                 self._fade_overlay.set_alpha(int(self._fade_alpha))
-                self.screen.blit(self._fade_overlay, (0, 0))
+                ui_surf.blit(self._fade_overlay, (0, 0))
                 # Subtle Envel portal cyan-gold scanline sweep during scene transitions!
                 if self._fade_alpha > 75.0:
                     p = (self._fade_alpha - 75.0) / 180.0
                     band_y = int(UI_HEIGHT * (0.5 - 0.45 * (1.0 - p))) if self._fade_dir == 1 else int(UI_HEIGHT * (0.5 + 0.45 * (1.0 - p)))
-                    pygame.draw.line(self.screen, (42, 198, 206), (0, band_y), (UI_WIDTH, band_y), 2)
-                    pygame.draw.line(self.screen, (186, 255, 252), (0, band_y), (UI_WIDTH, band_y), 1)
+                    pygame.draw.line(ui_surf, (42, 198, 206), (0, band_y), (UI_WIDTH, band_y), 2)
+                    pygame.draw.line(ui_surf, (186, 255, 252), (0, band_y), (UI_WIDTH, band_y), 1)
 
             if (not IS_ANDROID) and pygame.mouse.get_focused():
-                self._render_custom_cursor(self.screen, raw_mouse, vmouse)
+                self._render_custom_cursor(ui_surf, raw_mouse, vmouse)
+
+            # Present onto physical screen (direct on Desktop SCALED, letterboxed 16:9 on Android phones/TVs!)
+            if ui_surf is not self.screen:
+                self._update_viewport()
+                vp_x, vp_y, vp_w, vp_h = self._viewport
+                self.screen.fill((0, 0, 0))
+                scaled = pygame.transform.scale(ui_surf, (vp_w, vp_h))
+                self.screen.blit(scaled, (vp_x, vp_y))
 
             pygame.display.flip()
+            if IS_ANDROID and not self._android_loading_hidden:
+                self._hide_android_loading_screen()
 
         try:
             pygame.mouse.set_visible(True)
