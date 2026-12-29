@@ -22,8 +22,11 @@ jobs:
         run: |
           SDK_DIR="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
           SDKMAN="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          sudo ln -sfn "$SDK_DIR/cmdline-tools/latest" "$SDK_DIR/tools"
           yes | "$SDKMAN" --licenses >/dev/null || true
           "$SDKMAN" "platforms;android-33" "build-tools;34.0.0" "platform-tools"
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> $GITHUB_ENV
+          echo "/usr/lib/jvm/java-17-openjdk-amd64/bin" >> $GITHUB_PATH
           python3 -c "p='buildozer.spec'; s=open(p).read().replace('[app]\n', '[app]\nandroid.sdk_path = $SDK_DIR\nandroid.skip_update = True\n', 1); open(p,'w').write(s)"
 
       - name: Cache Buildozer directory
